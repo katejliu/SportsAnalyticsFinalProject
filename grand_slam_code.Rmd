@@ -1,0 +1,496 @@
+---
+title: "Which Grand Slam Is Hardest to Win? Project code"
+author: "Kate Liu, Claire Roberts, Joey Vo, Disha Raj"
+date: "SDS 365 Sports Analytics · December 2026"
+output:
+  html_document:
+    toc: true
+---
+## Setup: packages, constants and helpers
+
+```{r setup}
+# Knit from the folder that holds data_raw/ (the project folder).
+# Packages: install.packages(c("tidyverse", "sandwich", "lmtest", "pROC", "knitr", "kableExtra"))  # MASS ships with R
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.pos = "H", out.width = "88%",
+                      dev = "png", dpi = 150)
+library(tidyverse)
+library(sandwich)   # cluster-robust standard errors
+library(lmtest)     # coeftest() with a custom vcov
+library(pROC)       # AUC
+library(knitr)
+library(kableExtra)
+set.seed(365)
+
+# Find the data: when running chunks in RStudio, switch to the folder this .Rmd is saved in
+if (interactive() && requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+  rmd_dir <- dirname(rstudioapi::getSourceEditorContext()$path)
+  if (dir.exists(file.path(rmd_dir, "data_raw"))) setwd(rmd_dir)
+}
+if (!dir.exists("data_raw")) {
+  stop("Can't find the data_raw folder in ", getwd(),
+       ". Unzip GrandSlam_Project_code_and_data.zip and open final_report.Rmd from inside the ",
+       "GrandSlam_Project folder (it must sit next to data_raw/).")
+}
+
+SLAMS  <- c("Australian Open", "Roland Garros", "Wimbledon", "US Open")
+ROUNDS <- c("R128", "R64", "R32", "R16", "QF", "SF", "F")
+SLAM_COLS <- c("Australian Open" = "#257de0", "Roland Garros" = "#f47230",
+               "Wimbledon" = "#00b894", "US Open" = "#d28e05")
+theme_set(theme_minimal(base_size = 11) +
+            theme(plot.title = element_text(face = "bold"), panel.grid.minor = element_blank()))
+
+tab <- function(df, caption, ...) {
+  kable(df, caption = caption, booktabs = TRUE, ...) %>%
+    kable_styling(latex_options = c("hold_position", "scale_down"))
+}
+pct <- function(x, d = 1) sprintf(paste0("%.", d, "f%%"), 100 * x)
+ci  <- function(est, lo, hi, d = 2) sprintf(paste0("%.", d, "f (%.", d, "f–%.", d, "f)"), est, lo, hi)
+```
+
+## 1. Match data: load, clean and build variables
+
+```{r data-matches}
+#Dataset 1
+read_year <- function(y) read_csv(sprintf("data_raw/atp_matches_%d.csv", y), col_types = cols(.default = "c"))
+raw <- map_dfr(2016:2026, read_year) %>% type_convert()
+
+slam_raw <- raw %>%
+  filter(tourney_level == "G") %>%
+  mutate(slam = recode(str_to_title(tourney_name), "Us Open" = "US Open"),   # fixes "Us Open" vs "US Open"
+         year = tourney_date %/% 10000)
+
+slam <- slam_raw %>%
+  filter(!str_detect(coalesce(score, ""), "RET|W/O|DEF|ABD")) %>%             # retirements, walkovers, defaults
+  filter(!is.na(winner_rank), !is.na(loser_rank), winner_rank != loser_rank) %>%  # unranked players
+  mutate(fav_win  = as.integer(winner_rank < loser_rank),
+         upset    = 1L - fav_win,
+         fav_rank = pmin(winner_rank, loser_rank),
+         dog_rank = pmax(winner_rank, loser_rank),
+         log_rr   = log(dog_rank / fav_rank),
+         fav_id   = if_else(fav_win == 1, winner_id, loser_id),
+         dog_id   = if_else(fav_win == 1, loser_id, winner_id),
+         round    = factor(round, levels = ROUNDS),
+         slam     = factor(slam, levels = SLAMS),
+         sets     = str_count(score, "-"),
+         total_games = map_dbl(str_split(score, " "), function(s)
+           sum(map_dbl(s, function(x) sum(as.numeric(str_split(str_remove(x, "\\(.*"), "-")[[1]]))))))
+
+#Fatigue: minutes each player already played earlier in the same tournament (missing minutes count as 0)
+player_minutes <- bind_rows(
+  slam %>% transmute(tourney_id, r = as.integer(round), pid = winner_id, minutes),
+  slam %>% transmute(tourney_id, r = as.integer(round), pid = loser_id,  minutes)) %>%
+  group_by(tourney_id, pid, r) %>% summarise(m = sum(minutes, na.rm = TRUE), .groups = "drop") %>%
+  arrange(tourney_id, pid, r) %>% group_by(tourney_id, pid) %>%
+  mutate(prior_min = cumsum(m) - m) %>% ungroup() %>% select(tourney_id, pid, r, prior_min)
+
+slam <- slam %>% mutate(r = as.integer(round)) %>%
+  left_join(player_minutes, by = c("tourney_id", "fav_id" = "pid", "r")) %>% rename(fav_prior = prior_min) %>%
+  left_join(player_minutes, by = c("tourney_id", "dog_id" = "pid", "r")) %>% rename(dog_prior = prior_min) %>%
+  mutate(fatigue_diff_hr = (coalesce(fav_prior, 0) - coalesce(dog_prior, 0)) / 60)
+```
+
+## 2. Weather data and roof-closure (indoor) proxy
+
+```{r data-weather}
+#Dataset 2
+# Each line: tourney_id|variable|16 daily values starting the day before tourney_date.
+wx <- map_dfr(list.files("data_raw", "^weather_part", full.names = TRUE), function(f) {
+  read_lines(f) %>% discard(~ str_starts(.x, "#") | .x == "") %>%
+    str_split_fixed("\\|", 3) %>% as_tibble(.name_repair = ~ c("tourney_id", "var", "vals"))
+}) %>% mutate(vals = map(vals, ~ as.numeric(str_split(.x, ",")[[1]])))
+wx_list <- split(wx, wx$tourney_id)
+
+# Usual playing days for each round (1 = Sunday before tourney_date)
+round_window <- tibble(round = ROUNDS, a = c(2, 4, 6, 8, 10, 12, 15), b = c(4, 6, 8, 10, 12, 14, 15))
+get_wx <- function(tid, v, a, b, f = mean) {
+  vals <- wx_list[[tid]] %>% filter(var == v) %>% pull(vals) %>% .[[1]]
+  f(vals[a:b])
+}
+
+slam <- slam %>%
+  left_join(round_window, by = "round") %>%
+  mutate(a = if_else(round == "R128" & (slam == "Roland Garros" | (slam == "Australian Open" & year >= 2024)), 1, a),
+         temp     = pmap_dbl(list(tourney_id, a, b), ~ get_wx(..1, "T", ..2, ..3)),
+         max_temp = pmap_dbl(list(tourney_id, a, b), ~ get_wx(..1, "T", ..2, ..3, max)),
+         humid    = pmap_dbl(list(tourney_id, a, b), ~ get_wx(..1, "H", ..2, ..3)),
+         precip   = pmap_dbl(list(tourney_id, a, b), ~ get_wx(..1, "P", ..2, ..3)),
+         wind     = pmap_dbl(list(tourney_id, a, b), ~ get_wx(..1, "W", ..2, ..3))) %>%
+  # Roof-closure proxy: likely show-court match on a wet day, or an AO extreme-heat day
+  mutate(indoor = as.integer((slam != "Roland Garros" | year >= 2020) &
+                             (fav_rank <= 8 | round %in% c("QF", "SF", "F")) &
+                             (precip >= 3 | (slam == "Australian Open" & max_temp >= 35))),
+         temp_raw = temp, precip_raw = precip,
+         # fixed values (not NA) for indoor matches so glm() keeps them
+         temp   = if_else(indoor == 1, 22, temp),
+         humid  = if_else(indoor == 1, 50, humid),
+         precip = if_else(indoor == 1, 0,  precip),
+         wind   = if_else(indoor == 1, 0,  wind))
+```
+
+## 3. Data checks
+
+```{r checks}
+# Consistency checks quoted above
+stopifnot(all(slam$sets %in% 3:5), all(slam$fav_rank != slam$dog_rank),
+          !anyNA(select(slam, temp, humid, precip, wind)))
+table(slam$sets); range(slam$minutes, na.rm = TRUE)
+filter(slam, minutes > 360) %>% select(year, slam, round, winner_name, loser_name, score)
+```
+
+## 4. Exploratory data analysis
+
+### Chi-square test and Holm pairwise comparisons
+
+```{r eda-stats}
+table1 <- slam %>% group_by(slam) %>%
+  summarise(matches = n(), upset_rate = mean(upset), se = sqrt(upset_rate * (1 - upset_rate) / matches),
+            med_win = median(winner_rank), med_lrr = median(log_rr),
+            mean_dur = mean(minutes, na.rm = TRUE), miss_dur = mean(is.na(minutes)))
+chi <- chisq.test(table(slam$slam, slam$upset))
+pw  <- with(table1, pairwise.prop.test(round(upset_rate * matches), matches, p.adjust.method = "holm"))
+dimnames(pw$p.value) <- list(SLAMS[-1], SLAMS[-4])
+
+chi
+pw
+```
+
+### Table 1: summary statistics by Slam
+
+```{r table1-print}
+table1 %>%
+  transmute(Slam = slam, Matches = format(matches, big.mark = ","),
+            `Upset rate (95% CI)` = sprintf("%.1f%% (%.1f, %.1f)", 100 * upset_rate,
+                                            100 * (upset_rate - 1.96 * se), 100 * (upset_rate + 1.96 * se)),
+            `Median winner rank` = med_win, `Median log rank ratio` = round(med_lrr, 2),
+            `Mean duration (min)` = round(mean_dur, 1), `Missing duration` = pct(miss_dur)) %>%
+  tab("Summary statistics by Grand Slam, 2016–2026")
+```
+
+### Figure 1: rank distribution of players by round
+
+```{r fig1, fig.width=7.5, fig.height=5, out.width="92%", fig.cap="Rank distribution of players in each round of each Slam, 2016–2026."}
+# One row per player per match (winner and loser), using all main-draw matches before cleaning
+rank_df <- bind_rows(
+  slam_raw %>% transmute(tourney_name = slam, round, player_rank_at_match = winner_rank),
+  slam_raw %>% transmute(tourney_name = slam, round, player_rank_at_match = loser_rank)) %>%
+  mutate(player_rank_group = case_when(
+           player_rank_at_match <= 250 & player_rank_at_match > 100 ~ "101-250",
+           player_rank_at_match <= 100 & player_rank_at_match > 50  ~ "51-100",
+           player_rank_at_match <= 50  & player_rank_at_match > 25  ~ "26-50",
+           player_rank_at_match <= 25  & player_rank_at_match > 10  ~ "11-25",
+           player_rank_at_match <= 10                               ~ "1-10",
+           is.na(player_rank_at_match)                              ~ "unranked",
+           TRUE                                                     ~ "250+"),
+         player_rank_group = factor(player_rank_group,
+                                    levels = c("unranked", "250+", "101-250", "51-100", "26-50", "11-25", "1-10")),
+         round = factor(round, levels = ROUNDS),
+         tourney_name = factor(tourney_name, levels = SLAMS))
+
+total <- rank_df %>% group_by(round, tourney_name) %>% summarize(total_players = n(), .groups = "drop")
+
+rank_df %>% group_by(round, tourney_name, player_rank_group) %>%
+  summarize(Player_count = n(), .groups = "drop") %>%
+  left_join(total, by = c("round", "tourney_name")) %>%
+  mutate(player_prop = Player_count / total_players) %>%
+  ggplot(aes(x = round, y = player_prop, fill = player_rank_group)) +
+  geom_col(width = 0.85, position = position_stack(reverse = TRUE)) +
+  facet_wrap(~ tourney_name, nrow = 2) +
+  scale_y_continuous(labels = scales::percent, expand = c(0, 0)) +
+  scale_fill_brewer(palette = "Blues", direction = 1) +
+  theme_minimal(base_size = 12) +
+  labs(x = "Round", y = "Percentage of Players", fill = "Player Rank",
+       title = "Rank Distributions of Each Tennis Major throughout Rounds")
+```
+
+### Numbers quoted with Figure 1
+
+```{r finals}
+# Raw numbers quoted below: top-10 finalists, and top-25 share of R32/R16 players
+pl <- bind_rows(slam_raw %>% transmute(slam, round, rk = winner_rank),
+                slam_raw %>% transmute(slam, round, rk = loser_rank))
+pl %>% filter(round == "F") %>% group_by(slam) %>% summarise(top10 = sum(rk <= 10, na.rm = TRUE), n = n())
+pl %>% filter(round %in% c("R32", "R16")) %>% group_by(slam) %>% summarise(top25 = mean(rk <= 25, na.rm = TRUE))
+```
+
+### Figure 2: match duration by outcome
+
+```{r fig2, fig.width=6.8, fig.height=3.4, fig.cap="Match duration by Slam and outcome, 2016–2026."}
+slam %>% filter(!is.na(minutes)) %>%
+  mutate(outcome = if_else(upset == 1, "Upset", "Favourite won")) %>%
+  ggplot(aes(slam, minutes, fill = outcome)) +
+  geom_boxplot(outlier.size = 0.6, outlier.alpha = 0.4) +
+  scale_fill_manual(values = c("Favourite won" = "#bdbdbd", "Upset" = "#f4623a"), name = NULL) +
+  labs(title = "Match duration by Slam and outcome, 2016–2026", x = NULL, y = "Minutes played") +
+  theme(legend.position = "top")
+```
+
+### Figure 3: upset rate with 95% confidence intervals
+
+```{r fig3, fig.width=6.2, fig.height=3.2, out.width="75%", fig.cap="Upset rate by Slam with 95% confidence intervals."}
+ggplot(table1, aes(slam, upset_rate * 100)) +
+  geom_errorbar(aes(ymin = (upset_rate - 1.96 * se) * 100, ymax = (upset_rate + 1.96 * se) * 100), width = 0.12) +
+  geom_point(size = 2.5) +
+  labs(title = "Upset rate by Slam with 95% confidence intervals", x = NULL, y = "Upset rate (%)")
+```
+
+## 5. Logistic regression models (Model 0, Model 1, Model 2)
+
+```{r models}
+m0 <- glm(fav_win ~ log_rr, family = binomial, data = slam)
+m1 <- update(m0, . ~ . + slam + round + temp + humid + precip + wind + indoor + fatigue_diff_hr)
+m2 <- update(m1, . ~ . + log_rr:slam)
+
+vc <- function(m) vcovCL(m, cluster = ~ tourney_id, type = "HC1")   # clustered by tournament-year
+ct1 <- coeftest(m1, vcov = vc(m1))
+
+wald <- function(m, pattern) {
+  i <- grep(pattern, names(coef(m))); b <- coef(m)[i]; V <- vc(m)[i, i]
+  W <- as.numeric(t(b) %*% solve(V) %*% b)
+  c(chisq = W, df = length(i), p = pchisq(W, length(i), lower.tail = FALSE))
+}
+wald_slam <- wald(m1, "^slam")
+wald_wx   <- wald(m1, "^(temp|humid|precip|wind|indoor)$")
+wald_int  <- wald(m2, "^log_rr:slam")
+
+# Cluster-robust Wald tests for groups of terms
+wald_slam   # all Slam terms in Model 1
+wald_wx     # weather + indoor terms in Model 1
+wald_int    # log rank ratio x Slam terms in Model 2
+```
+
+### Table 2: likelihood-ratio tests
+
+```{r table2}
+lrt <- anova(m0, m1, m2, test = "LRT")
+tibble(Comparison = c("Model 0 to Model 1", "Model 1 to Model 2"),
+       `Terms added` = c("Slam, round, weather, indoor, fatigue", "log rank ratio x Slam"),
+       `Chi-square` = round(lrt$Deviance[-1], 2), df = lrt$Df[-1],
+       `p-value` = format.pval(lrt$`Pr(>Chi)`[-1], digits = 2, eps = 0.001)) %>%
+  tab(sprintf("Likelihood-ratio tests between nested models (n = %s)", format(nrow(slam), big.mark = ",")))
+```
+
+### Table 3: Model 1 coefficients (cluster-robust)
+
+```{r table3}
+terms3 <- c("log_rr", "slamRoland Garros", "slamWimbledon", "slamUS Open", "roundSF",
+            "temp", "humid", "precip", "wind", "indoor", "fatigue_diff_hr")
+labels3 <- c("log rank ratio (+1)", "Roland Garros (vs AO)", "Wimbledon (vs AO)", "US Open (vs AO)",
+             "Semi-final (vs R128)", "Max temperature (+1 °C)", "Humidity (+1 point)", "Rain (+1 mm/day)",
+             "Wind (+1 km/h)", "Indoor (roof proxy)", "Fatigue gap (+1 hour)")
+interp3 <- c("Facing an opponent ranked ~2.7x lower more than doubles the favourite's odds",
+             "No clear difference", "No clear difference",
+             "At the same ranking gap, favourites' odds are 23% lower than in Melbourne",
+             "Only 75 semi-finals; likely chance", "No heat effect", "No clear effect",
+             "Wetter days lean toward upsets (as in H3), but not significantly", "No wind effect",
+             "Not significant; likely reflects show-court scheduling",
+             "Each extra hour the favourite has played cuts his odds by 11%")
+tibble(Predictor = labels3,
+       `Odds ratio` = sprintf("%.2f", exp(ct1[terms3, 1])),
+       `95% CI` = sprintf("%.2f–%.2f", exp(ct1[terms3, 1] - 1.96 * ct1[terms3, 2]),
+                          exp(ct1[terms3, 1] + 1.96 * ct1[terms3, 2])),
+       `p-value` = format.pval(ct1[terms3, 4], digits = 2, eps = 0.001),
+       Interpretation = interp3) %>%
+  tab("Selected coefficients from Model 1 (odds ratios for the favourite winning, cluster-robust 95% CIs)") %>%
+  column_spec(5, width = "6cm")
+```
+
+### Ranking slope at each Slam (Model 2)
+
+```{r slopes}
+V2 <- vc(m2); b2 <- coef(m2)
+slopes <- map_dfr(SLAMS, function(s) {
+  L <- setNames(rep(0, length(b2)), names(b2)); L["log_rr"] <- 1
+  if (s != SLAMS[1]) L[paste0("log_rr:slam", s)] <- 1
+  est <- sum(L * b2); se <- sqrt(t(L) %*% V2 %*% L)[1]
+  tibble(slam = s, slope = est, lo = est - 1.96 * se, hi = est + 1.96 * se)
+})
+
+slopes
+```
+
+### Figure 4: predicted win probability by ranking gap
+
+```{r fig4, fig.width=6.5, fig.height=3.5, fig.cap="Predicted probability that the favourite wins, by ranking gap and Slam (Model 2, second round, typical conditions, shaded 95% CIs). The Wimbledon curve is the flattest: big ranking edges help least there."}
+outdoor <- filter(slam, indoor == 0)
+typical <- tibble(temp = median(outdoor$temp), humid = median(outdoor$humid), precip = 0,
+                  wind = median(outdoor$wind), indoor = 0, fatigue_diff_hr = 0)
+pred_ci <- function(m, nd) {
+  X <- model.matrix(delete.response(terms(m)), nd, xlev = m$xlevels)
+  eta <- X %*% coef(m); se <- sqrt(rowSums((X %*% vc(m)) * X))
+  tibble(p = plogis(eta[, 1]), lo = plogis(eta[, 1] - 1.96 * se), hi = plogis(eta[, 1] + 1.96 * se))
+}
+grid <- expand_grid(log_rr = seq(0.05, 3.2, length.out = 60), slam = factor(SLAMS, SLAMS),
+                    round = factor("R64", ROUNDS)) %>% bind_cols(typical[rep(1, 240), ])
+grid <- bind_cols(grid, pred_ci(m2, grid))
+ggplot(grid, aes(log_rr, p * 100, colour = slam, fill = slam)) +
+  geom_ribbon(aes(ymin = lo * 100, ymax = hi * 100), alpha = 0.12, colour = NA) + geom_line(linewidth = 1) +
+  scale_colour_manual(values = SLAM_COLS, name = NULL) + scale_fill_manual(values = SLAM_COLS, name = NULL) +
+  coord_cartesian(ylim = c(45, 100)) +
+  labs(title = "How much a ranking edge is worth at each Slam (Model 2)",
+       x = "log(underdog rank / favourite rank)", y = "P(favourite wins), %") +
+  theme(legend.position = "bottom")
+```
+
+### Weather × ranking check
+
+```{r weather-int}
+m2w <- update(m2, . ~ . + log_rr:temp + log_rr:humid + log_rr:wind)
+ct2w <- coeftest(m2w, vcov = vc(m2w))
+wald_wxint <- wald(m2w, "^log_rr:(temp|humid|wind)$")
+
+ct2w[grep("^log_rr:(temp|humid|wind)$", rownames(ct2w)), ]
+wald_wxint
+```
+
+### Table 4: difficulty ranking (typical match and title probability)
+
+```{r difficulty}
+typical_match <- tibble(log_rr = log(50 / 10), slam = factor(SLAMS, SLAMS), round = factor("R64", ROUNDS)) %>%
+  bind_cols(typical[rep(1, 4), ]) %>% { bind_cols(., pred_ci(m2, .)) }
+
+path <- slam %>% filter(fav_rank <= 4) %>% group_by(round) %>%
+  summarise(opp = median(dog_rank)) %>% mutate(opp = pmax(opp, 3.5))
+title_nd <- expand_grid(slam = factor(SLAMS, SLAMS), round = factor(ROUNDS, ROUNDS)) %>%
+  left_join(path, by = "round") %>% mutate(log_rr = log(opp / 3)) %>% bind_cols(typical[rep(1, 28), ])
+X_t <- model.matrix(delete.response(terms(m2)), title_nd, xlev = m2$xlevels)
+draws <- MASS::mvrnorm(4000, coef(m2), vc(m2))
+title_prob <- map_dfr(SLAMS, function(s) {
+  i <- which(title_nd$slam == s)
+  sims <- apply(plogis(X_t[i, ] %*% t(draws)), 2, prod)
+  tibble(slam = s, p_title = prod(plogis(X_t[i, ] %*% coef(m2))),
+         t_lo = unname(quantile(sims, 0.025)), t_hi = unname(quantile(sims, 0.975)))
+})
+
+difficulty <- slopes %>%
+  left_join(typical_match %>% transmute(slam = as.character(slam), p, lo_m = lo, hi_m = hi), by = "slam") %>%
+  left_join(title_prob, by = "slam") %>% arrange(p_title)
+difficulty %>%
+  transmute(Slam = slam, `Value of a ranking edge (slope)` = ci(slope, lo, hi),
+            `P(No. 10 beats No. 50, 2nd round)` = sprintf("%.1f%% (%.1f–%.1f)", 100 * p, 100 * lo_m, 100 * hi_m),
+            `P(world No. 3 wins the title)` = sprintf("%.1f%% (%.1f–%.1f)", 100 * p_title, 100 * t_lo, 100 * t_hi),
+            `Difficulty rank` = c("1 (hardest)", "2", "3", "4 (easiest)")) %>%
+  tab("Difficulty of each Slam from Model 2 (typical outdoor conditions; 95% cluster-robust intervals)")
+```
+
+### Figure 5: Slam difficulty
+
+```{r fig5, fig.width=7.5, fig.height=3.0, out.width="95%", fig.cap="Slam difficulty from Model 2. (a) The ranking slope at each Slam. (b) The modelled chance that the world No. 3 wins seven matches in a row against typical opponents."}
+bind_rows(
+  difficulty %>% transmute(slam, panel = "(a) Value of a ranking edge (log-odds slope)", est = slope, lo, hi),
+  difficulty %>% transmute(slam, panel = "(b) P(world No. 3 wins the title), %",
+                           est = 100 * p_title, lo = 100 * t_lo, hi = 100 * t_hi)) %>%
+  mutate(slam = factor(slam, rev(SLAMS))) %>%
+  ggplot(aes(est, slam, colour = slam)) +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.2, orientation = "y") + geom_point(size = 3) +
+  facet_wrap(~ panel, scales = "free_x") +
+  scale_colour_manual(values = SLAM_COLS, guide = "none") +
+  labs(title = "Slam difficulty from Model 2 (95% cluster-robust intervals)", x = NULL, y = NULL)
+```
+
+## 6. Out-of-sample validation (train 2016–2024, test 2025–26)
+
+### Table 5
+
+```{r table5}
+train <- filter(slam, year <= 2024); test <- filter(slam, year >= 2025)
+validation <- map_dfr(list(`Model 0: ranking only` = m0, `Model 1: + Slam, round, weather, fatigue` = m1,
+                           `Model 2: + ranking x Slam` = m2), function(m) {
+  p <- predict(update(m, data = train), newdata = test, type = "response"); y <- test$fav_win
+  tibble(AUC = as.numeric(auc(y, p, quiet = TRUE)),
+         `Log loss` = -mean(y * log(p) + (1 - y) * log(1 - p)),
+         `Brier score` = mean((p - y)^2), Accuracy = pct(mean((p > 0.5) == y)))
+}, .id = "Model")
+validation %>% mutate(across(c(AUC, `Log loss`, `Brier score`), ~ sprintf("%.3f", .x))) %>%
+  tab(sprintf("Out-of-sample performance (trained on 2016–2024, tested on %d matches from 2025–26)", nrow(test)))
+```
+
+### Figure 6: calibration
+
+```{r fig6, fig.width=5, fig.height=3.6, out.width="65%", fig.cap="Calibration on the 2025–26 hold-out. Each point groups one-eighth of test matches by predicted probability. Points near the dashed line mean predicted and observed win rates agree."}
+map_dfr(list(`Model 0: ranking only` = m0, `Model 2: full + ranking x Slam` = m2), function(m) {
+  p <- predict(update(m, data = train), newdata = test, type = "response")
+  tibble(p = p, y = test$fav_win) %>% mutate(bin = ntile(p, 8)) %>%
+    group_by(bin) %>% summarise(pred = mean(p), obs = mean(y))
+}, .id = "model") %>%
+  ggplot(aes(pred, obs, colour = model)) + geom_abline(linetype = 2, colour = "grey60") +
+  geom_line(linewidth = 1) + geom_point(size = 2) +
+  scale_colour_manual(values = c("#666666", "#257de0"), name = NULL) +
+  labs(title = "Calibration on 2025–26 hold-out", x = "Predicted P(favourite wins)", y = "Observed share won") +
+  theme(legend.position = "bottom")
+```
+
+## 7. Robustness: surface-aware Elo ratings
+
+```{r elo, cache=TRUE}
+# Elo ratings from every tour-level match 2010-2026 (2010-15 = warm-up)
+all_m <- map_dfr(2010:2026, read_year) %>% type_convert() %>%
+  filter(!str_detect(coalesce(score, ""), "W/O|DEF")) %>%
+  mutate(ro = coalesce(unname(c(R128 = 0, R64 = 1, R32 = 2, R16 = 3, QF = 4, SF = 5, F = 6,
+                                 BR = 6, ER = 0)[round]), 3)) %>%
+  arrange(tourney_date, tourney_id, ro, match_num)
+
+K <- function(n) 250 / (n + 5)^0.4                     # FiveThirtyEight-style decaying K-factor
+e_all <- new.env(); n_all <- new.env(); e_srf <- new.env(); n_srf <- new.env()
+get0v <- function(env, k, d) if (exists(k, envir = env, inherits = FALSE)) get(k, envir = env) else d
+pre <- matrix(NA_real_, nrow(all_m), 2)
+for (i in seq_len(nrow(all_m))) {
+  w <- as.character(all_m$winner_id[i]); l <- as.character(all_m$loser_id[i])
+  ws <- paste(w, all_m$surface[i]); ls <- paste(l, all_m$surface[i])
+  ew <- get0v(e_all, w, 1500); el <- get0v(e_all, l, 1500)
+  sw <- get0v(e_srf, ws, 1500); sl <- get0v(e_srf, ls, 1500)
+  pre[i, ] <- c(ew - el, sw - sl)                       # pre-match, winner minus loser
+  pw <- 1 / (1 + 10^((el - ew) / 400)); ps <- 1 / (1 + 10^((sl - sw) / 400))
+  assign(w, ew + K(get0v(n_all, w, 0)) * (1 - pw), e_all); assign(l, el - K(get0v(n_all, l, 0)) * (1 - pw), e_all)
+  assign(ws, sw + K(get0v(n_srf, ws, 0)) * (1 - ps), e_srf); assign(ls, sl - K(get0v(n_srf, ls, 0)) * (1 - ps), e_srf)
+  assign(w, get0v(n_all, w, 0) + 1, n_all); assign(l, get0v(n_all, l, 0) + 1, n_all)
+  assign(ws, get0v(n_srf, ws, 0) + 1, n_srf); assign(ls, get0v(n_srf, ls, 0) + 1, n_srf)
+}
+elo_pre <- all_m %>% transmute(tourney_id, match_num, elo_wl = pre[, 1], selo_wl = pre[, 2])
+```
+
+### Table 6: AUC of ranking vs Elo, with bootstrap intervals
+
+```{r table6, dependson="elo"}
+elo_check <- slam %>%
+  left_join(elo_pre, by = c("tourney_id", "match_num")) %>%
+  mutate(sgn = if_else(fav_win == 1, 1, -1),            # favourite minus underdog
+         elo = sgn * elo_wl, blend = sgn * (0.5 * elo_wl + 0.5 * selo_wl))
+auc_of <- function(y, x) as.numeric(auc(y, x, quiet = TRUE, direction = "<"))
+elo_tab <- elo_check %>% group_by(slam) %>%
+  summarise(auc_rank = auc_of(fav_win, log_rr), auc_elo = auc_of(fav_win, elo),
+            auc_selo = auc_of(fav_win, blend), disagree = mean(blend < 0)) %>%
+  mutate(gain = auc_selo - auc_rank)
+
+# Bootstrap CI for the gain, resampling whole tournaments
+boot_gain <- map_dfr(SLAMS, function(s) {
+  by_t <- split(filter(elo_check, slam == s), ~ tourney_id)
+  g <- replicate(1000, {
+    dd <- bind_rows(by_t[sample(length(by_t), replace = TRUE)])
+    auc_of(dd$fav_win, dd$blend) - auc_of(dd$fav_win, dd$log_rr)
+  })
+  tibble(slam = s, g_lo = quantile(g, 0.025), g_hi = quantile(g, 0.975))
+})
+
+elo_tab %>% mutate(slam = as.character(slam)) %>% left_join(boot_gain, by = "slam") %>%
+  transmute(Slam = slam, `ATP ranking` = sprintf("%.3f", auc_rank), `Overall Elo` = sprintf("%.3f", auc_elo),
+            `Surface-aware Elo` = sprintf("%.3f", auc_selo),
+            `Gain over ranking (95% bootstrap CI)` = sprintf("%+.3f (%.3f to %.3f)", gain, g_lo, g_hi),
+            `Elo and ranking disagree on favourite` = pct(disagree)) %>%
+  tab("How well each strength measure separates winners from losers at each Slam (AUC)")
+```
+
+### Figure 7: ranking vs surface-aware Elo
+
+```{r fig7, fig.width=6.5, fig.height=3.2, fig.cap="AUC of the ATP ranking versus a surface-aware Elo rating at each Slam. The gap is largest at Roland Garros and Wimbledon."}
+elo_tab %>% select(slam, `ATP ranking (log rank ratio)` = auc_rank, `Surface-aware Elo` = auc_selo) %>%
+  pivot_longer(-slam, names_to = "measure", values_to = "auc") %>%
+  ggplot(aes(slam, auc, fill = measure)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  geom_text(aes(label = sprintf("%.3f", auc)), position = position_dodge(width = 0.75), vjust = -0.4, size = 2.8) +
+  scale_fill_manual(values = c("#9e9e9e", "#257de0"), name = NULL) +
+  coord_cartesian(ylim = c(0.6, 0.78)) +
+  labs(title = "ATP ranking loses the most information on clay and grass",
+       x = NULL, y = "AUC (higher = better)") +
+  theme(legend.position = "top")
+```
